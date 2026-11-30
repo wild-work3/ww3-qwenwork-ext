@@ -29,6 +29,9 @@ const (
 type Flow struct {
 	ID          string `json:"id"`
 	Verifier    string `json:"verifier"`
+	Challenge   string `json:"challenge,omitempty"`
+	Nonce       string `json:"nonce,omitempty"`
+	MachineID   string `json:"machineId,omitempty"`
 	State       string `json:"state"`
 	Port        int    `json:"port,omitempty"`
 	RedirectURI string `json:"redirectUri,omitempty"`

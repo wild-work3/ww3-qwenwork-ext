@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"wild-work3/qwenwork-ext/internal/protocol/errkind"
@@ -117,7 +118,7 @@ func (c *Client) RefreshToken(a *Auth) error {
 	body := mustJSON(map[string]string{"refresh_token": a.RefreshToken, "target": "c"})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Web+EpDTRefresh, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.Gateway+EpDTRefresh, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -149,13 +150,11 @@ func (c *Client) RefreshToken(a *Auth) error {
 	if dt == "" {
 		dt = out.Token
 	}
-	if dt == "" {
-		return &AuthError{Kind: errkind.SessionDead, Msg: "刷新响应不含 token"}
+	if dt == "" || out.RefreshToken == "" {
+		return &AuthError{Kind: errkind.SessionDead, Msg: "刷新响应缺少完整 token 对"}
 	}
 	a.AccessToken = dt
-	if out.RefreshToken != "" {
-		a.RefreshToken = out.RefreshToken
-	}
+	a.RefreshToken = out.RefreshToken
 	switch {
 	case out.ExpiresAt != "":
 		if t, err := time.Parse(time.RFC3339, out.ExpiresAt); err == nil {
@@ -273,18 +272,22 @@ func (c *Client) ChatStream(a *Auth, body []byte) (rc io.ReadCloser, status int,
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	traceReq(rawURL, req.Header, prepared) // W3-59：上游请求体落盘
 	resp, err := c.StreamHTTP.Do(req)
 	if err != nil {
 		cancel()
+		traceErr("upstream", err)
 		return nil, 0, nil, err
 	}
 	if resp.StatusCode/100 != 2 {
 		defer cancel()
 		defer resp.Body.Close()
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		traceResp(resp.StatusCode, b)
 		return nil, resp.StatusCode, b, nil
 	}
-	return &cancelOnClose{rc: resp.Body, cancel: cancel}, resp.StatusCode, nil, nil
+	traceResp(resp.StatusCode, nil)
+	return monitorIdle(resp.Body, c.IdleTimeout, cancel), resp.StatusCode, nil, nil
 }
 
 type cancelOnClose struct {
@@ -298,6 +301,47 @@ func (c *cancelOnClose) Close() error {
 	return c.rc.Close()
 }
 
+var errIdle = errors.New("upstream idle timeout")
+
+type idleStream struct {
+	rc      io.ReadCloser
+	cancel  context.CancelFunc
+	mu      sync.Mutex
+	timer   *time.Timer
+	timeout time.Duration
+	idle    bool
+}
+
+func monitorIdle(rc io.ReadCloser, d time.Duration, cancel context.CancelFunc) io.ReadCloser {
+	s := &idleStream{rc: rc, cancel: cancel, timeout: d}
+	if d > 0 {
+		s.timer = time.AfterFunc(d, func() { s.mu.Lock(); s.idle = true; s.mu.Unlock(); cancel() })
+	}
+	return s
+}
+func (s *idleStream) Read(p []byte) (int, error) {
+	n, e := s.rc.Read(p)
+	s.mu.Lock()
+	if n > 0 && s.timer != nil && !s.idle {
+		s.timer.Reset(s.timeout)
+	}
+	idle := s.idle
+	s.mu.Unlock()
+	if e != nil && idle {
+		return n, errIdle
+	}
+	return n, e
+}
+func (s *idleStream) Close() error {
+	s.mu.Lock()
+	if s.timer != nil {
+		s.timer.Stop()
+	}
+	s.mu.Unlock()
+	s.cancel()
+	return s.rc.Close()
+}
+
 // doBearer 发一个 Web Bearer GET 并解 {code,data,msg} 信封。
 func (c *Client) doBearer(rawURL string, a *Auth) (json.RawMessage, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -309,12 +353,15 @@ func (c *Client) doBearer(rawURL string, a *Auth) (json.RawMessage, error) {
 	req.Header.Set("Authorization", "Bearer "+a.AccessToken)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "qoderwork/0.1.8")
+	traceReq(rawURL, req.Header, nil) // W3-59：控制面请求落盘
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		traceErr("upstream", err)
 		return nil, &AuthError{Kind: errkind.Conn, Msg: "请求失败: " + err.Error()}
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	traceResp(resp.StatusCode, data)
 	if resp.StatusCode/100 != 2 {
 		return nil, &AuthError{Kind: Classify(resp.StatusCode, string(data)), Msg: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, truncate(string(data), 200))}
 	}
@@ -336,17 +383,82 @@ func (c *Client) doBearer(rawURL string, a *Auth) (json.RawMessage, error) {
 }
 
 // modelEntry 是 /api/v2/model/list 的 scene 元素。
+// PriceFactor 用指针区分「上游缺倍率字段」与「倍率为 0」：缺字段时不得当免费，
+// 转 Model 时置 RateExplicit=false（与旧版 chat-modes 解析同口径，绝不臆造）。
 type modelEntry struct {
-	Key            string  `json:"key"`
-	DisplayName    string  `json:"display_name"`
-	Enable         bool    `json:"enable"`
-	IsDefault      bool    `json:"is_default"`
-	PriceFactor    float64 `json:"price_factor"`
-	MaxInputTokens int     `json:"max_input_tokens"`
+	Key            string   `json:"key"`
+	DisplayName    string   `json:"display_name"`
+	Enable         bool     `json:"enable"`
+	IsDefault      bool     `json:"is_default"`
+	IsNew          bool     `json:"is_new"`
+	PriceFactor    *float64 `json:"price_factor"`
+	MaxInputTokens int      `json:"max_input_tokens"`
+}
+
+type chatMode struct {
+	Key            string   `json:"key"`
+	Enable         bool     `json:"enable"`
+	IsNew          bool     `json:"is_new"`
+	PriceFactor    *float64 `json:"price_factor"`
+	CostFactor     *float64 `json:"cost_factor"`
+	MaxInputTokens int      `json:"max_input_tokens"`
+	IsReasoning    bool     `json:"is_reasoning"`
+	IsVL           bool     `json:"is_vl"`
+	I18n           struct {
+		DisplayName struct {
+			Zh string `json:"zh"`
+			En string `json:"en"`
+		} `json:"display_name"`
+	} `json:"i18n"`
+}
+
+// FetchModels 优先 Bearer chat-modes，失败回退 COSY。
+func (c *Client) FetchModels(a *Auth) ([]Model, error) {
+	if a == nil || a.AccessToken == "" {
+		return nil, &AuthError{Kind: errkind.SessionDead, Msg: "缺少凭据"}
+	}
+	if data, err := c.doBearer(c.Web+EpChatModes, a); err == nil {
+		var scenes map[string][]chatMode
+		if json.Unmarshal(data, &scenes) == nil {
+			var out []Model
+			for _, e := range scenes["qwork"] {
+				if !e.Enable || e.Key == "" {
+					continue
+				}
+				name := e.I18n.DisplayName.Zh
+				if name == "" {
+					name = e.I18n.DisplayName.En
+				}
+				if name == "" {
+					name = e.Key
+				}
+				ctx := e.MaxInputTokens
+				if ctx <= 0 || ctx > 180000 {
+					ctx = 180000
+				}
+				m := Model{ID: e.Key, Name: name, ContextWindow: ctx, SupportsImages: e.IsVL, SupportsReasoning: e.IsReasoning, SupportsTools: true}
+				if e.PriceFactor != nil {
+					m.PriceFactor = *e.PriceFactor
+					m.RateExplicit = true
+				} else if e.CostFactor != nil {
+					m.PriceFactor = *e.CostFactor
+					m.RateExplicit = true
+				}
+				if e.IsNew {
+					m.RateNote = "新档位"
+				}
+				out = append(out, m)
+			}
+			if len(out) > 0 {
+				return out, nil
+			}
+		}
+	}
+	return c.fetchCOSYModels(a)
 }
 
 // FetchModels 通过 COSY 签名拉取模型表；签名 body 必须为空串。
-func (c *Client) FetchModels(a *Auth) ([]Model, error) {
+func (c *Client) fetchCOSYModels(a *Auth) ([]Model, error) {
 	uid, name, _, token := c.identity(a)
 	sess, err := NewCosySession(uid, name, "", token)
 	if err != nil {
@@ -368,32 +480,40 @@ func (c *Client) FetchModels(a *Auth) ([]Model, error) {
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	traceReq(rawURL, req.Header, nil) // W3-59：模型目录请求落盘
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
+		traceErr("upstream", err)
 		return nil, &AuthError{Kind: errkind.Conn, Msg: "拉取模型失败: " + err.Error()}
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	traceResp(resp.StatusCode, data)
 	if resp.StatusCode/100 != 2 {
 		return nil, &AuthError{Kind: Classify(resp.StatusCode, string(data)), Msg: fmt.Sprintf("拉取模型 HTTP %d: %s", resp.StatusCode, truncate(string(data), 200))}
 	}
-	var pay struct {
-		Scenes map[string][]modelEntry `json:"scenes"`
-	}
-	if err := json.Unmarshal(data, &pay); err != nil {
+	var scenes map[string][]modelEntry
+	if err := json.Unmarshal(data, &scenes); err != nil {
 		return nil, err
 	}
 	var out []Model
-	for _, e := range pay.Scenes["qwork"] {
+	for _, e := range scenes["qwork"] {
 		if !e.Enable || e.Key == "" {
 			continue
 		}
 		m := Model{
-			ID:            e.Key,
-			Name:          e.DisplayName,
-			ContextWindow: e.MaxInputTokens,
-			SupportsTools: true,
-			PriceFactor:   e.PriceFactor,
+			ID:                e.Key,
+			Name:              e.DisplayName,
+			ContextWindow:     e.MaxInputTokens,
+			SupportsTools:     true,
+			SupportsReasoning: true,
+		}
+		if e.PriceFactor != nil {
+			m.PriceFactor = *e.PriceFactor
+			m.RateExplicit = true
+		}
+		if e.IsNew {
+			m.RateNote = "新档位"
 		}
 		if m.Name == "" {
 			m.Name = e.Key
@@ -407,7 +527,7 @@ func (c *Client) FetchModels(a *Auth) ([]Model, error) {
 		out = append(out, m)
 	}
 	if len(out) == 0 {
-		return StaticModels(), nil
+		return nil, fmt.Errorf("models api returned empty qwork scene")
 	}
 	return out, nil
 }

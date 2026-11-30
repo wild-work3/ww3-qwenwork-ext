@@ -26,6 +26,14 @@ func ToModelInfo(ms []Model) []meta.ModelInfo {
 				Vision:    m.SupportsImages,
 				Reasoning: true,
 			},
+			// Pricing 随目录逐模型上报（W3-60）：Rate 是相对倍率（pro=1.0 基准，
+			// 与旧版 wild-work 一致）；上游目录缺 price_factor 时 Explicit=false，
+			// 消费方必须显 unknown，绝不当免费。
+			Pricing: &meta.Pricing{
+				Rate:     m.PriceFactor,
+				Note:     m.RateNote,
+				Explicit: &m.RateExplicit,
+			},
 		})
 	}
 	return out

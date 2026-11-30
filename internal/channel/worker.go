@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"wild-work3/qwenwork-ext/internal/protocol/chat"
 	"wild-work3/qwenwork-ext/internal/protocol/errkind"
@@ -26,8 +27,11 @@ func (d *Daemon) generate(ctx context.Context, p Raw, emit plugin.Emit) (Raw, *E
 		k := errKindOf(err)
 		return nil, errf(k, scopeOfKind(k), "%v", err)
 	}
+	start := time.Now()
 	if Log != nil {
 		Log.Infof("chat.generate uid=%s model=%s msgs=%d tools=%d", acct.UID, req.Model, len(req.Messages), len(req.Tools))
+		Log.Debugf("chat.generate 请求体摘要: roles=%s max_tokens=%v effort=%q",
+			roleSummary(req.Messages), derefInt(req.MaxTokens), req.ReasoningEffort)
 	}
 
 	u, err := c.Stream(ctx, acct, &req, qw.Emitter(func(event string, payload map[string]any) error {
@@ -38,11 +42,19 @@ func (d *Daemon) generate(ctx context.Context, p Raw, emit plugin.Emit) (Raw, *E
 			return nil, errf(errkind.Cancel, errkind.ScopeRequest, "请求已取消")
 		}
 		k := errKindOf(err)
+		if Log != nil {
+			Log.Errorf("chat.generate 失败 model=%s kind=%s 耗时=%dms: %v",
+				req.Model, k, time.Since(start).Milliseconds(), err)
+		}
 		d.recordChat(acct, req.Model, u, false, string(k))
 		return nil, errf(k, scopeOfKind(k), "%v", err)
 	}
 	if u == nil {
 		u = &chat.Usage{}
+	}
+	if Log != nil {
+		Log.Infof("chat.generate 完成 model=%s tokens=%d/%d 耗时=%dms",
+			req.Model, u.PromptTokens, u.CompletionTokens, time.Since(start).Milliseconds())
 	}
 	d.recordChat(acct, req.Model, u, true, "")
 	return mustJSON(u), nil

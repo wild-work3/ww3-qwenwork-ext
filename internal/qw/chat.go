@@ -150,7 +150,10 @@ func (c *Client) Stream(ctx context.Context, a *Auth, req *chat.GenerateRequest,
 		if errors.As(parseErr, &ae) {
 			return nil, ae
 		}
-		return nil, &AuthError{Kind: errkind.Conn, Msg: "读取上游流失败: " + parseErr.Error()}
+		if errors.Is(parseErr, errIdle) {
+			return nil, &AuthError{Kind: errkind.Conn, Msg: "上游空闲超时: " + parseErr.Error()}
+		}
+		return nil, &AuthError{Kind: errkind.Truncated, Msg: "上游流已中断: " + parseErr.Error()}
 	}
 	if truncated {
 		return nil, &AuthError{Kind: errkind.Truncated, Msg: "上游流已中断（响应不完整）"}
@@ -225,9 +228,6 @@ func applyUsage(u *chat.Usage, m map[string]any) {
 	}
 	if v, ok := m["total_tokens"]; ok {
 		u.TotalTokens = intOf(v)
-	}
-	if u.TotalTokens == 0 && u.PromptTokens > 0 && u.CompletionTokens > 0 {
-		u.TotalTokens = u.PromptTokens + u.CompletionTokens
 	}
 	cached, cachedReported := 0, false
 	for _, k := range []string{"prompt_cache_hit_tokens", "cache_read_input_tokens"} {
@@ -392,12 +392,5 @@ func markReported(u *chat.Usage) {
 	if u == nil {
 		return
 	}
-	derived := u.TotalTokens == 0 && u.PromptTokens > 0 && u.CompletionTokens > 0
-	if derived {
-		u.TotalTokens = u.PromptTokens + u.CompletionTokens
-	}
 	u.MarkReported()
-	if derived {
-		u.TotalReported = false
-	}
 }

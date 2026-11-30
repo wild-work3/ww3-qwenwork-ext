@@ -100,6 +100,7 @@ func ParseNestedSSE(r io.Reader, onChunk func(map[string]any) error, truncated *
 		if payload == "" {
 			continue
 		}
+		traceFrame([]byte(payload)) // W3-59：上游原始 SSE 信封帧落盘
 		var env envelope
 		if json.Unmarshal([]byte(payload), &env) != nil {
 			continue

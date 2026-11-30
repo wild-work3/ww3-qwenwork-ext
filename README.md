@@ -8,7 +8,7 @@ ww3 **QwenWork** 渠道插件（`manifest.id = qwenwork`，命名空间前缀 ``
 | 插件 ID | `qwenwork` |
 | 类型 | `channel`（渠道插件） |
 | 命名空间前缀 | `qwenwork/` |
-| 认证范式 | （见 manifest `auth.methods`） |
+| 认证范式 | `device_poll`（浏览器授权、无本机回调） |
 | 协议 | IPC 协议 v1（`protocol: {min:1, max:1}`） |
 | 运行形态 | 一请求一进程（`execution.control = call`、`conversation = call`），不常驻 |
 
@@ -21,6 +21,8 @@ bash build.sh                              # → dist/qwenwork-ext[.exe]（本�
 bash build.sh --zip                        # 另打 dist/qwenwork-<version>-<os>-<arch>.zip
 bash build.sh --zip --target linux/arm64   # 交叉编译（CI 用；本地日常不需要）
 ```
+
+ZIP 包根仅包含可执行文件；构建时生成的 `dist/manifest.json` 仅用于校验/注册，不装入 ZIP。`manifest` 命令不创建运行数据目录（W3-58）。`--clean` 只清理 dist 产物，不删除运行数据。
 
 包名带平台后缀是**强制约定**：同一个版本号为 6 个平台各发一个包，注册文件的 `versions[].file`
 靠它区分。单一可执行文件在各平台的形态：Windows `.exe`（PE/COFF）、Linux 无扩展名（ELF）、
@@ -45,6 +47,9 @@ curl -L -o ww3-conformance.exe \
 ```bash
 ./dist/qwenwork-ext.exe manifest --out -
 ./dist/qwenwork-ext.exe ping --data ./data
+# login 会经自身 call 子进程调用 auth.begin，打印浏览器地址；等待期间经 auth.status 轮询
+./dist/qwenwork-ext.exe login --data ./data --wait 300
+# 也可用 login 打印的 flow ID 继续：status --flow <id> / login --flow <id> --wait 300
 ```
 
 ## 数据目录
@@ -55,6 +60,7 @@ curl -L -o ww3-conformance.exe \
 <data>/auths/     凭据（与旧版 wild-work.exe 的 auths/ 格式可互换）
 <data>/logs/      日志
 <data>/stat/      插件自记流水
+<data>/auths/flows/  设备登录流程状态
 ```
 
 ## 发布

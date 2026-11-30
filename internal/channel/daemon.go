@@ -11,11 +11,9 @@ package channel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
-	"strings"
 	"time"
 
 	"wild-work3/qwenwork-ext/internal/protocol/authflow"
@@ -57,19 +55,17 @@ func NewDaemon(dataDir string) *Daemon {
 		store:   qw.NewStore(dataDir),
 		flow:    qw.NewFlowStore(dataDir),
 		client:  qw.New(),
-		stat:    stat.Open(dataDir),
+		stat:    stat.OpenFor(dataDir, PluginID),
 	}
 }
 
-// Serve 按执行形态跑协议循环（call=一次性；stdio=常连）。
-func Serve(ctx context.Context, mode, dataDir string, in io.Reader, out io.Writer) error {
+// Serve 按唯一形态跑协议循环（call，W3-65：stdio 已删除）。
+func Serve(ctx context.Context, dataDir string, in io.Reader, out io.Writer) error {
 	r := registry(NewDaemon(dataDir))
-	switch mode {
-	case plugin.ModeCall:
-		return r.ServeOnce(ctx, in, out)
-	default:
-		return r.ServeStdio(ctx, in, out)
-	}
+	// W3-59：请求/响应落盘（WW3_TRACE=1 时生效），联调复盘看「core 发了什么 / 我们回了什么」。
+	r.SetTrace(cli.Trace(dataDir, PluginID))
+	qw.Trace = cli.Trace(dataDir, PluginID) // 上游 HTTP 请求/响应也落同一份 trace
+	return r.ServeOnce(ctx, in, out)
 }
 
 // Manifest 上报插件元数据与能力清单。
@@ -78,17 +74,15 @@ func Manifest() meta.Manifest {
 		ID:              PluginID,
 		Name:            "QwenWork",
 		DefaultChannels: []meta.DefaultChannel{{ID: PluginID, Name: "QwenWork", Config: map[string]any{}}},
-		Version:         "1.0.0",
-		Kind:            "channel",
+		Version:         "1.0.1",
 		Protocol: meta.ProtocolRng{
 			Min: 1,
 			Max: 1,
 		},
 		Execution: meta.Execution{
-			Control:            plugin.ModeCall,
-			Conversation:       plugin.ModeCall,
-			MaxWorkers:         4,
-			IdleTimeoutSeconds: 0,
+			Control:      plugin.ModeCall,
+			Conversation: plugin.ModeCall,
+			MaxWorkers:   4,
 		},
 		Capabilities: meta.Capabilities{
 			Control: []string{
@@ -145,18 +139,18 @@ func registry(d *Daemon) *plugin.Registry {
 	return r
 }
 
-// ---- 登录（loopback_callback + PKCE）----
+// ---- 设备登录（浏览器登记 nonce，插件只轮询）----
 
 func (d *Daemon) authMethods(ctx context.Context, p Raw) (Raw, *Err) {
 	return mustJSON(authflow.MethodsResult{
 		Methods: []authflow.Method{{
-			ID:          "loopback",
-			Type:        authflow.TypeLoopback,
+			ID:          "device",
+			Type:        authflow.TypeDevicePoll,
 			Label:       "浏览器登录",
-			Description: "点击后在浏览器打开 QwenWork 授权页，授权完成后自动回调本机。",
+			Description: "打开设备授权页，完成授权后轮询令牌。",
 			Default:     true,
 		}},
-		Note: "登录成功后凭据保存在插件私有目录，不会经 IPC 传输。",
+		Note: "登录成功后凭据保存在共享数据根的 auths/，令牌不会经 IPC 传输。",
 	}), nil
 }
 
@@ -169,76 +163,21 @@ func (d *Daemon) authBegin(ctx context.Context, p Raw) (Raw, *Err) {
 	if err != nil {
 		return nil, errf(errkind.BadParams, errkind.ScopeRequest, "创建登录流程失败: %v", err)
 	}
-	// 无常驻进程：登录需要在本机监听随机端口，放到分离子进程里跑。
-	if err := d.spawnLogin(flowID); err != nil {
-		_ = d.flow.Delete(flowID)
-		return nil, errf(errkind.Conn, errkind.ScopeChannel, "启动登录进程失败: %v", err)
-	}
-	// 短轮询流程文件，等子进程绑端口后拿 AuthURL。
-	authURL, state := d.waitFlowURL(ctx, flowID, 5*time.Second)
-	if authURL == "" && state == qw.FlowFailed {
-		f, _ := d.flow.Load(flowID)
-		msg := "登录进程启动后未就绪"
-		if f != nil && f.Error != "" {
-			msg = f.Error
-		}
-		_ = d.flow.Delete(flowID)
-		return nil, errf(errkind.Conn, errkind.ScopeChannel, "发起登录失败: %s", msg)
+	f, err := d.flow.Load(flowID)
+	if err != nil {
+		return nil, errf(errkind.Conn, errkind.ScopeChannel, "读取登录流程失败: %v", err)
 	}
 	return mustJSON(authflow.BeginResult{
 		FlowID:           flowID,
-		Type:             authflow.TypeLoopback,
-		Method:           orDefault(req.Method, "loopback"),
-		AuthURL:          authURL,
+		Type:             authflow.TypeDevicePoll,
+		Method:           orDefault(req.Method, "device"),
+		AuthURL:          f.AuthURL,
 		State:            string(authflow.StateWaitingUser),
 		Prompt:           "请在弹出的浏览器页面完成登录，完成后回到面板即可。",
-		CanPasteCallback: true,
+		CanPasteCallback: false,
 		NextPollMS:       2000,
-		ExpiresAt:        time.Now().Add(10 * time.Minute).Format(time.RFC3339),
+		ExpiresAt:        time.Now().Add(5 * time.Minute).Format(time.RFC3339),
 	}), nil
-}
-
-// spawnLogin 起一个分离的登录子进程（自身 login 子命令），由其监听回调端口。
-func (d *Daemon) spawnLogin(flowID string) error {
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	args := []string{"login", "--flow", flowID}
-	if d.dataDir != "" {
-		args = append(args, "--data", d.dataDir)
-	}
-	cmd := exec.Command(exe, args...)
-	cmd.Stdin = nil
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	cmd.Env = os.Environ()
-	return cmd.Start()
-}
-
-// waitFlowURL 轮询流程文件直到拿到 AuthURL 或失败/超时。
-func (d *Daemon) waitFlowURL(ctx context.Context, flowID string, d2 time.Duration) (string, string) {
-	deadline := time.Now().Add(d2)
-	for {
-		if f, err := d.flow.Load(flowID); err == nil {
-			switch f.State {
-			case qw.FlowWaitingUser, qw.FlowSuccess:
-				if f.AuthURL != "" {
-					return f.AuthURL, f.State
-				}
-			case qw.FlowFailed, qw.FlowExpired, qw.FlowCancelled:
-				return f.AuthURL, f.State
-			}
-		}
-		if time.Now().After(deadline) {
-			return "", qw.FlowStarting
-		}
-		select {
-		case <-ctx.Done():
-			return "", qw.FlowStarting
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
 }
 
 func (d *Daemon) authStatus(ctx context.Context, p Raw) (Raw, *Err) {
@@ -252,6 +191,13 @@ func (d *Daemon) authStatus(ctx context.Context, p Raw) (Raw, *Err) {
 			State: authflow.StateFailed,
 			Error: &authflow.Error{Kind: string(errkind.NotFound), Message: "登录流程不存在或已过期"},
 		}), nil
+	}
+	if f.State == qw.FlowWaitingUser {
+		err := qw.PollDevice(ctx, d.flow, d.store, req.FlowID)
+		if err != nil && !errors.Is(err, qw.ErrPending) {
+			_ = d.flow.Update(req.FlowID, func(fl *qw.Flow) { fl.State = qw.FlowFailed; fl.Error = err.Error() })
+		}
+		f, _ = d.flow.Load(req.FlowID)
 	}
 	res := authflow.StatusResult{State: authflow.State(f.State), Hint: f.Error}
 	switch f.State {
@@ -276,7 +222,7 @@ func (d *Daemon) authStatus(ctx context.Context, p Raw) (Raw, *Err) {
 				Nickname:  orDefault(nick, uid),
 				ChannelID: PluginID,
 				ExpiresAt: exp,
-				LoginKind: string(authflow.TypeLoopback),
+				LoginKind: string(authflow.TypeDevicePoll),
 				AuthFile:  f.AuthFile,
 			}
 		}
@@ -292,32 +238,8 @@ func (d *Daemon) authStatus(ctx context.Context, p Raw) (Raw, *Err) {
 	return mustJSON(res), nil
 }
 
-// authFinish 是人工粘贴回调地址的兜底入口（CanPasteCallback=true）。
 func (d *Daemon) authFinish(ctx context.Context, p Raw) (Raw, *Err) {
-	var req authflow.FinishRequest
-	if err := json.Unmarshal(p, &req); err != nil {
-		return nil, errf(errkind.BadParams, errkind.ScopeRequest, "参数解析失败: %v", err)
-	}
-	if req.FlowID == "" {
-		return nil, errf(errkind.BadParams, errkind.ScopeRequest, "缺少 flow_id")
-	}
-	if raw := strings.TrimSpace(req.CallbackURL); raw != "" {
-		if err := qw.FinishWithCallbackURL(ctx, d.flow, d.store, req.FlowID, raw); err != nil {
-			k := errKindOf(err)
-			return nil, errf(k, scopeOfKind(k), "完成登录失败: %v", err)
-		}
-		// 必须回传完整 StatusResult（含 Account），否则网关侧只会缓存
-		// 这个精简结果而不会调用 status 补账，账号永远落不了库。
-		return d.authStatus(ctx, p)
-	}
-	if code := strings.TrimSpace(req.Values["code"]); code != "" {
-		if err := qw.FinishWithCode(ctx, d.flow, d.store, req.FlowID, code); err != nil {
-			k := errKindOf(err)
-			return nil, errf(k, scopeOfKind(k), "完成登录失败: %v", err)
-		}
-		return d.authStatus(ctx, p)
-	}
-	return nil, errf(errkind.BadParams, errkind.ScopeRequest, "请提供回调地址或授权码")
+	return nil, errf(errkind.BadParams, errkind.ScopeRequest, "设备登录无需提交回调，请轮询 auth.status")
 }
 
 func (d *Daemon) authCancel(ctx context.Context, p Raw) (Raw, *Err) {
@@ -352,7 +274,7 @@ func (d *Daemon) accountsList(ctx context.Context, p Raw) (Raw, *Err) {
 			UID:       qw.AuthName(a.UID),
 			Nickname:  orDefault(a.Nickname, a.UID),
 			Status:    status,
-			LoginKind: string(authflow.TypeLoopback),
+			LoginKind: string(authflow.TypeDevicePoll),
 			ExpiresAt: exp,
 			ChannelID: PluginID,
 			Prefixes:  []string{PluginID},
@@ -390,8 +312,8 @@ func (d *Daemon) account(name string, cfg Config) (*qw.Auth, *qw.Client, error) 
 		if err := c.RefreshToken(picked); err != nil {
 			return nil, nil, err
 		}
-		if err := d.store.Save(picked); err != nil && Log != nil {
-			Log.Errorf("刷新后写回凭据失败: %v", err)
+		if err := d.store.Save(picked); err != nil {
+			return nil, nil, &qw.AuthError{Kind: errkind.AccountFault, Msg: "刷新后写回凭据失败: " + err.Error()}
 		}
 	}
 	return picked, c, nil
@@ -439,7 +361,13 @@ func (d *Daemon) creditsGet(ctx context.Context, p Raw) (Raw, *Err) {
 	}
 	res, err := c.FetchResource(acct)
 	if err != nil {
+		if Log != nil {
+			Log.Errorf("credits.get 失败 uid=%s kind=%s: %v", acct.UID, errKindOf(err), err)
+		}
 		return mustJSON(map[string]any{"balance": nil, "items": []meta.ResourceItem{}}), nil
+	}
+	if Log != nil {
+		Log.Debugf("credits.get uid=%s balance=%v items=%d", acct.UID, res.Balance, len(res.Items))
 	}
 	items := res.Items
 	if items == nil {

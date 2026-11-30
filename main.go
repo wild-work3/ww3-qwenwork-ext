@@ -3,7 +3,6 @@
 // 子命令：
 //
 //	call      协议一次性调用（core/宿主使用；也是所有子命令的真实 IPC 通道）
-//	stdio     协议常连模式
 //	manifest  打印插件元数据
 //	ping      逐个探活协议方法
 //	login     执行登录（--flow <id> 时接管已创建的流程；否则新建）
@@ -28,10 +27,10 @@ import (
 	"time"
 
 	"wild-work3/qwenwork-ext/internal/channel"
+	"wild-work3/qwenwork-ext/internal/protocol/authflow"
 	"wild-work3/qwenwork-ext/internal/protocol/chat"
 	"wild-work3/qwenwork-ext/internal/protocol/cli"
 	"wild-work3/qwenwork-ext/internal/protocol/plugin"
-	"wild-work3/qwenwork-ext/internal/qw"
 )
 
 // dataDirGlobal 是本进程解析出的数据目录。
@@ -39,12 +38,12 @@ var dataDirGlobal string
 
 func main() {
 	app := cli.NewApp("qwenwork-ext", "QwenWork 渠道插件（COSY 签名 + 嵌套 SSE）", "call")
+	channelManifest := channel.Manifest()
+	app.SetManifestVersion(channelManifest.ID, channelManifest.Version,
+		channelManifest.Protocol.Min, channelManifest.Protocol.Max) // --version 自报身份（W3-57）
 
 	cCall := app.Cmd("call", "协议一次性调用")
 	pCall := cCall.Str("data", "", "数据目录（--data / $WW3_DATA / 可执行文件目录）")
-
-	cStdio := app.Cmd("stdio", "协议常连模式")
-	pStdio := cStdio.Str("data", "", "数据目录")
 
 	cManifest := app.Cmd("manifest", "打印插件元数据")
 	pManOut := cManifest.Str("out", "", "写入文件（默认 stdout）")
@@ -86,8 +85,6 @@ func main() {
 	switch cmd.CmdName() {
 	case plugin.ModeCall:
 		dataFlag = *pCall
-	case plugin.ModeStdio:
-		dataFlag = *pStdio
 	case "ping":
 		dataFlag = *nPing.data
 	case "login":
@@ -102,14 +99,19 @@ func main() {
 		dataFlag = *nChat.data
 	}
 	dataDirGlobal = cli.ResolveData(dataFlag)
-	channel.Log, _ = cli.NewLogger("qwenwork", cli.LogPath(dataDirGlobal, "qwenwork"))
-	if channel.Log != nil {
-		defer channel.Log.Close()
+	// manifest 是纯元数据命令（core/gateway 安装对表会跑它），不该为它建数据目录：
+	// core 调 `exe manifest` 时不带 --data，若这里无条件 NewLogger，日志会落到 exe 所在
+	// 目录（plugins/<id>/logs/），污染安装树（W3-58）。
+	if cmd.CmdName() != "manifest" {
+		channel.Log, _ = cli.NewLogger("qwenwork", cli.LogPath(dataDirGlobal, "qwenwork"))
+		if channel.Log != nil {
+			defer channel.Log.Close()
+		}
 	}
 
 	switch cmd.CmdName() {
-	case plugin.ModeCall, plugin.ModeStdio:
-		if err := channel.Serve(context.Background(), cmd.CmdName(), dataDirGlobal, os.Stdin, os.Stdout); err != nil {
+	case plugin.ModeCall:
+		if err := channel.Serve(context.Background(), dataDirGlobal, os.Stdin, os.Stdout); err != nil {
 			fail("%s 退出: %v", cmd.CmdName(), err)
 		}
 	case "manifest":
@@ -218,41 +220,53 @@ func spawnInvoke(method string, params any) (string, error) {
 // ---- 各命令实现 ----
 
 func runLogin(cfg map[string]any, flowID string, waitSec int) {
-	fs := qw.NewFlowStore(dataDirGlobal)
-	as := qw.NewStore(dataDirGlobal)
-
 	if flowID == "" {
-		// 独立登录：本进程创建流程并监听回调。
-		base, _ := cfg["base_url"].(string)
-		id, err := qw.PrepareFlow(fs, base)
-		if err != nil {
-			fail("创建登录流程失败: %v", err)
+		var begin authflow.BeginResult
+		if err := json.Unmarshal([]byte(callOnce("auth.begin", map[string]any{"method": "device", "config": cfg})), &begin); err != nil {
+			fail("解析登录流程失败: %v", err)
 		}
-		flowID = id
-		fmt.Fprintf(os.Stderr, "登录流程 %s 已创建\n", flowID)
+		if begin.FlowID == "" || begin.AuthURL == "" {
+			fail("登录流程缺少 flow_id 或 auth_url")
+		}
+		flowID = begin.FlowID
+		fmt.Fprintf(os.Stderr, "登录流程 %s 已创建\n请在浏览器打开以下地址完成登录：\n\n  %s\n\n", flowID, begin.AuthURL)
 	}
-	if _, err := fs.Load(flowID); err != nil {
-		fail("登录流程 %s 不存在: %v", flowID, err)
+	if waitSec < 0 {
+		fail("--wait 不可为负数")
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	err := qw.RunLoopback(ctx, fs, as, flowID, func(f *qw.Flow) {
-		fmt.Fprintf(os.Stderr, "请在浏览器打开以下地址完成登录：\n\n  %s\n\n", f.AuthURL)
-	})
-	if err != nil {
-		fail("登录失败: %v", err)
+	if waitSec == 0 {
+		fmt.Fprintf(os.Stderr, "可用 status --flow %s 查询状态；login --flow %s --wait 300 等待完成\n", flowID, flowID)
+		return
 	}
-
-	f, err := fs.Load(flowID)
-	if err != nil {
-		fail("读取登录结果失败: %v", err)
+	deadline := time.Now().Add(time.Duration(waitSec) * time.Second)
+	for {
+		var status authflow.StatusResult
+		if err := json.Unmarshal([]byte(callOnce("auth.status", map[string]any{"flow_id": flowID, "config": cfg})), &status); err != nil {
+			fail("解析登录状态失败: %v", err)
+		}
+		switch status.State {
+		case authflow.StateSuccess:
+			if status.Account == nil {
+				fail("登录成功但缺少账号")
+			}
+			fmt.Printf("登录成功：uid=%s nickname=%s\n", status.Account.UID, status.Account.Nickname)
+			return
+		case authflow.StateFailed, authflow.StateExpired, authflow.StateCancelled:
+			fail("登录未完成: state=%s %s", status.State, status.Hint)
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			fail("等待登录超时，流程 ID: %s", flowID)
+		}
+		interval := time.Duration(status.NextPollMS) * time.Millisecond
+		if interval <= 0 {
+			interval = 2 * time.Second
+		}
+		if interval > remaining {
+			interval = remaining
+		}
+		time.Sleep(interval)
 	}
-	if f.State != qw.FlowSuccess {
-		fail("登录未完成: state=%s %s", f.State, f.Error)
-	}
-	fmt.Printf("登录成功：uid=%s nickname=%s\n", f.UID, f.Nickname)
-	_ = waitSec
 }
 
 func runStatus(cfg map[string]any, flowID string) {
