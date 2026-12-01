@@ -74,7 +74,7 @@ func Manifest() meta.Manifest {
 		ID:              PluginID,
 		Name:            "QwenWork",
 		DefaultChannels: []meta.DefaultChannel{{ID: PluginID, Name: "QwenWork", Config: map[string]any{}}},
-		Version:         "1.0.1",
+		Version:         "1.0.2",
 		Protocol: meta.ProtocolRng{
 			Min: 1,
 			Max: 1,

@@ -1,7 +1,6 @@
 {
   "schema": 1,
   "id": "qwenwork",
-  "kind": "channel",
   "model": "qwenwork/flash",
   "live_model": "qwenwork/flash",
   "auth": {
