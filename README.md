@@ -6,7 +6,7 @@ ww3 **QwenWork** 渠道插件（`manifest.id = qwenwork`，命名空间前缀 ``
 | 项 | 值 |
 |---|---|
 | 插件 ID | `qwenwork` |
-| 类型 | `channel`（渠道插件） |
+| 插槽 | `model`（声明 `chat.generate`；插件无 `kind` 分类，W3-71） |
 | 命名空间前缀 | `qwenwork/` |
 | 认证范式 | `device_poll`（浏览器授权、无本机回调） |
 | 协议 | IPC 协议 v1（`protocol: {min:1, max:1}`） |
@@ -59,7 +59,7 @@ curl -L -o ww3-conformance.exe \
 ```
 <data>/auths/     凭据（与旧版 wild-work.exe 的 auths/ 格式可互换）
 <data>/logs/      日志
-<data>/stat/      插件自记流水
+<data>/stats/     插件自记流水（W3-58 由 stat 改名）
 <data>/auths/flows/  设备登录流程状态
 ```
 

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"wild-work3/qwenwork-ext/internal/protocol/errkind"
+	"github.com/wild-work3/ww3-protocol/errkind"
 )
 
 func TestCatalogPriorityAndFallback(t *testing.T) {

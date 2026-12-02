@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"wild-work3/qwenwork-ext/internal/protocol/meta"
+	"github.com/wild-work3/ww3-protocol/meta"
 )
 
 // ToModelInfo 把本地模型表转成协议模型表（前缀 qwenwork/）。

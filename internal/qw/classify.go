@@ -3,7 +3,7 @@ package qw
 import (
 	"net/http"
 	"strings"
-	"wild-work3/qwenwork-ext/internal/protocol/errkind"
+	"github.com/wild-work3/ww3-protocol/errkind"
 )
 
 var hardMarkers = []string{"insufficient credit", "no credit", "credit exhausted", "out of credit", "quota exceeded", "quota exhaust", "payment required", "credit not enough", "not enough credit", "credit is not enough", "积分不足", "额度不足", "余额不足", "积分用完", "额度用尽", "没有积分"}

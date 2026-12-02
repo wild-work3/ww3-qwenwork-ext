@@ -7,7 +7,7 @@ import (
 	"io"
 	"strings"
 
-	"wild-work3/qwenwork-ext/internal/protocol/errkind"
+	"github.com/wild-work3/ww3-protocol/errkind"
 )
 
 // envelope 是网关返回的嵌套 SSE 信封。

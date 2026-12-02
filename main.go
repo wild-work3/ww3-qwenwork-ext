@@ -27,10 +27,10 @@ import (
 	"time"
 
 	"wild-work3/qwenwork-ext/internal/channel"
-	"wild-work3/qwenwork-ext/internal/protocol/authflow"
-	"wild-work3/qwenwork-ext/internal/protocol/chat"
-	"wild-work3/qwenwork-ext/internal/protocol/cli"
-	"wild-work3/qwenwork-ext/internal/protocol/plugin"
+	"github.com/wild-work3/ww3-protocol/authflow"
+	"github.com/wild-work3/ww3-protocol/chat"
+	"github.com/wild-work3/ww3-protocol/cli"
+	"github.com/wild-work3/ww3-protocol/plugin"
 )
 
 // dataDirGlobal 是本进程解析出的数据目录。
